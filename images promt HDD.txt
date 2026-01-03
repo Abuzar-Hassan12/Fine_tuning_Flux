@@ -1,0 +1,1591 @@
+unplash
+UB12m1hxZtdHiSIA1aRjFoAv7Gcp0plwL9-ErcOzUcI
+
+
+pixbay
+53813344-505e2610a2f7e45ee3bed81b4
+
+
+
+Deepseek last promt 
+OKAY  you have give this new code that will solve BLIP issue now one thing i have kill terminal where mine first downloading of BLIP is happening and create a new terminal now you have to answer me that behind the scene downloading stop if yes then ok
+now this new code that solve BLIP  or caption issue 
+import os
+import json
+import time
+import random
+import requests
+import hashlib
+from datetime import datetime
+from pathlib import Path
+from typing import List, Tuple
+import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from tqdm import tqdm
+import sys
+
+# ================= ⚙️ CONFIGURATION =================
+BASE_DIR = r"D:\Flux_fine_tune_dataset"
+IMAGES_DIR = os.path.join(BASE_DIR, "images")
+METADATA_FILE = os.path.join(BASE_DIR, "captions.jsonl")
+LOG_FILE = os.path.join(BASE_DIR, "download_log.txt")
+PROCESSED_TRACKER = os.path.join(BASE_DIR, "processed_tracker.json")
+
+# API Key
+API_KEY = "XmJiVRIbnWBRz2TGwuGR908unnSyYA7FTOsrvU5KCWbmOtOeMPfu3mTp"
+
+# Quality settings
+MIN_WIDTH = 1920
+MIN_HEIGHT = 1080
+PREFER_COLOR = True
+
+# Download settings
+TARGET_IMAGES = 100000
+BATCH_SIZE = 30
+MAX_WORKERS = 4
+REQUEST_DELAY = 1.0
+
+# ================= 📝 PROCESSED IMAGES TRACKER =================
+
+class ProcessedTracker:
+    """Track which images have been processed"""
+    
+    def __init__(self, tracker_file: str):
+        self.tracker_file = tracker_file
+        self.data = self.load_tracker()
+    
+    def load_tracker(self) -> dict:
+        """Load tracker data"""
+        if os.path.exists(self.tracker_file):
+            try:
+                with open(self.tracker_file, 'r') as f:
+                    return json.load(f)
+            except:
+                return {"downloaded": [], "blip_captioned": []}
+        return {"downloaded": [], "blip_captioned": []}
+    
+    def save_tracker(self):
+        """Save tracker data"""
+        with open(self.tracker_file, 'w') as f:
+            json.dump(self.data, f, indent=2)
+    
+    def add_downloaded(self, image_id: str):
+        """Add downloaded image"""
+        if image_id not in self.data["downloaded"]:
+            self.data["downloaded"].append(image_id)
+            self.save_tracker()
+    
+    def add_blip_captioned(self, image_id: str):
+        """Add BLIP-captioned image"""
+        if image_id not in self.data["blip_captioned"]:
+            self.data["blip_captioned"].append(image_id)
+            self.save_tracker()
+    
+    def is_downloaded(self, image_id: str) -> bool:
+        """Check if image was downloaded"""
+        return image_id in self.data["downloaded"]
+    
+    def is_blip_captioned(self, image_id: str) -> bool:
+        """Check if image has BLIP caption"""
+        return image_id in self.data["blip_captioned"]
+    
+    def get_uncaptioned_images(self, image_dir: str) -> List[str]:
+        """Get images without BLIP captions"""
+        all_images = [f for f in os.listdir(image_dir) if f.endswith('.jpg')]
+        uncaptioned = []
+        
+        for img in all_images:
+            img_id = img.replace('.jpg', '').replace('img_', '')
+            if not self.is_blip_captioned(img_id):
+                uncaptioned.append(img)
+        
+        return uncaptioned
+
+# ================= 📥 SMART DOWNLOADER =================
+
+class SmartDownloader:
+    def __init__(self, base_dir: str, api_key: str):
+        self.base_dir = Path(base_dir)
+        self.images_dir = self.base_dir / "images"
+        self.metadata_file = self.base_dir / "captions.jsonl"
+        self.tracker = ProcessedTracker(PROCESSED_TRACKER)
+        self.api_key = api_key
+        self.headers = {"Authorization": api_key}
+        
+        # Create directories
+        self.images_dir.mkdir(parents=True, exist_ok=True)
+        
+        # Setup logging
+        self.setup_logging()
+        
+    def setup_logging(self):
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s - %(levelname)s - %(message)s',
+            handlers=[
+                logging.FileHandler(self.base_dir / "download.log"),
+                logging.StreamHandler()
+            ]
+        )
+        self.logger = logging.getLogger(__name__)
+    
+    def search_pexels(self, query: str) -> List[dict]:
+        """Search Pexels API"""
+        try:
+            url = "https://api.pexels.com/v1/search"
+            params = {
+                "query": query,
+                "per_page": 30,
+                "page": random.randint(1, 10),
+                "orientation": random.choice(["landscape", "portrait", "square"])
+            }
+            
+            response = requests.get(url, headers=self.headers, params=params, timeout=30)
+            
+            if response.status_code == 200:
+                data = response.json()
+                return data.get("photos", [])
+            elif response.status_code == 429:
+                self.logger.warning("Rate limit hit, waiting 1 hour...")
+                time.sleep(3600)
+                return []
+            else:
+                return []
+                
+        except Exception as e:
+            self.logger.error(f"Search error: {e}")
+            return []
+    
+    def download_single_image(self, photo: dict, image_index: int) -> Tuple[bool, str, str]:
+        """Download a single image"""
+        try:
+            # Generate image ID from URL
+            img_url = photo.get("src", {}).get("original", "")
+            img_id = hashlib.md5(img_url.encode()).hexdigest()[:10]
+            
+            # Check if already downloaded
+            if self.tracker.is_downloaded(img_id):
+                return False, "", "Already downloaded"
+            
+            # Check quality
+            if photo.get("width", 0) < MIN_WIDTH or photo.get("height", 0) < MIN_HEIGHT:
+                return False, "", "Low resolution"
+            
+            # Download image
+            response = requests.get(img_url, stream=True, timeout=30)
+            if response.status_code != 200:
+                return False, "", "Download failed"
+            
+            # Generate filename
+            filename = f"img_{image_index:06d}.jpg"
+            filepath = self.images_dir / filename
+            
+            # Save image
+            with open(filepath, 'wb') as f:
+                for chunk in response.iter_content(chunk_size=8192):
+                    f.write(chunk)
+            
+            # Generate caption
+            caption = self.generate_caption(photo, filename)
+            
+            # Track as downloaded
+            self.tracker.add_downloaded(img_id)
+            
+            return True, filename, caption
+            
+        except Exception as e:
+            self.logger.error(f"Error downloading: {e}")
+            return False, "", str(e)
+    
+    def generate_caption(self, photo: dict, filename: str) -> str:
+        """Generate basic caption"""
+        description = photo.get("alt", "")
+        photographer = photo.get("photographer", "")
+        
+        if not description or len(description) < 10:
+            description = "A high-quality photograph"
+        
+        quality_words = ["professional photography", "high resolution", 
+                        "sharp focus", "excellent composition", "vibrant colors"]
+        
+        selected = random.sample(quality_words, 3)
+        caption = f"{description}, {', '.join(selected)}"
+        
+        if photographer:
+            caption += f", by {photographer}"
+        
+        caption += "."
+        
+        # Create JSONL entry
+        entry = {
+            "file_name": filename,
+            "text": caption,
+            "source": "pexels",
+            "image_id": hashlib.md5(photo.get("src", {}).get("original", "").encode()).hexdigest()[:10]
+        }
+        
+        return json.dumps(entry)
+    
+    def save_caption(self, caption_json: str):
+        """Save caption to JSONL file"""
+        with open(self.metadata_file, 'a', encoding='utf-8') as f:
+            f.write(caption_json + '\n')
+    
+    def run_download(self, target_count: int):
+        """Main download loop"""
+        # Get existing images
+        existing = len([f for f in self.images_dir.glob("*.jpg")])
+        self.logger.info(f"Existing images: {existing}")
+        
+        if existing >= target_count:
+            self.logger.info(f"Already have {existing} images, target is {target_count}")
+            return
+        
+        # Calculate to download
+        to_download = target_count - existing
+        current_index = existing
+        
+        self.logger.info(f"Need to download {to_download} more images")
+        
+        # Get queries
+        queries = self.get_queries()
+        
+        with tqdm(total=to_download, desc="Downloading images") as pbar:
+            query_idx = 0
+            
+            while to_download > 0 and query_idx < len(queries):
+                query = queries[query_idx]
+                self.logger.info(f"Searching: {query[:80]}...")
+                
+                photos = self.search_pexels(query)
+                
+                if photos:
+                    # Download up to 5 images from this query
+                    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+                        futures = []
+                        for photo in photos[:5]:
+                            if to_download <= 0:
+                                break
+                            futures.append(executor.submit(self.download_single_image, photo, current_index))
+                            current_index += 1
+                        
+                        for future in as_completed(futures):
+                            success, filename, caption = future.result()
+                            
+                            if success:
+                                to_download -= 1
+                                pbar.update(1)
+                                self.save_caption(caption)
+                                self.logger.info(f"Downloaded {filename}")
+                            
+                            time.sleep(REQUEST_DELAY / MAX_WORKERS)
+                
+                query_idx += 1
+                time.sleep(1)
+        
+        self.logger.info(f"Download complete! Total images: {existing + (target_count - to_download)}")
+    
+    def get_queries(self) -> List[str]:
+        """Get search queries"""
+        categories = [
+            "professional portrait photography high quality",
+            "nature landscape 4k resolution",
+            "wildlife animals photography",
+            "city architecture modern",
+            "technology gadgets futuristic",
+            "food cuisine delicious",
+            "sports action dynamic",
+            "art creative colorful",
+            "travel destinations beautiful",
+            "business professional office"
+        ]
+        
+        # Enhance with quality words
+        enhanced = []
+        for query in categories:
+            quality = ["sharp focus", "excellent composition", "vibrant colors", "professional photography"]
+            enhanced_query = f"{query}, {', '.join(random.sample(quality, 2))}"
+            enhanced.append(enhanced_query)
+        
+        return enhanced
+
+# ================= 🎨 BLIP-2 CAPTION UPDATER (FIXED) =================
+
+class BlipCaptionUpdater:
+    """BLIP-2 caption updater with proper tracking"""
+    
+    def __init__(self, base_dir: str):
+        self.base_dir = Path(base_dir)
+        self.images_dir = self.base_dir / "images"
+        self.metadata_file = self.base_dir / "captions.jsonl"
+        self.tracker = ProcessedTracker(PROCESSED_TRACKER)
+        
+        # Model caching
+        self.model_loaded = False
+        self.processor = None
+        self.model = None
+        self.Image = None
+    
+    def setup_blip_once(self):
+        """Setup BLIP-2 only once, cache the model"""
+        if self.model_loaded:
+            return True
+        
+        try:
+            # Check if already installed
+            import importlib
+            required = ['transformers', 'torch', 'PIL']
+            
+            for pkg in required:
+                try:
+                    importlib.import_module(pkg.lower() if pkg == 'PIL' else pkg)
+                except ImportError:
+                    print(f"Installing {pkg}...")
+                    import subprocess
+                    subprocess.check_call([sys.executable, "-m", "pip", "install", 
+                                         "transformers", "torch", "pillow", "accelerate"])
+            
+            from transformers import Blip2Processor, Blip2ForConditionalGeneration
+            import torch
+            from PIL import Image
+            
+            print("Loading BLIP-2 model (this happens only once)...")
+            
+            # Use smaller model for CPU
+            model_name = "Salesforce/blip2-opt-2.7b"
+            
+            self.processor = Blip2Processor.from_pretrained(model_name)
+            self.model = Blip2ForConditionalGeneration.from_pretrained(
+                model_name,
+                torch_dtype=torch.float32,  # Use float32 for CPU
+                device_map="auto"
+            )
+            
+            self.Image = Image
+            self.model_loaded = True
+            print("✅ BLIP-2 model loaded successfully")
+            return True
+            
+        except Exception as e:
+            print(f"❌ Failed to load BLIP-2: {e}")
+            print("Using basic captions instead")
+            return False
+    
+    def generate_blip_caption(self, image_path: Path) -> str:
+        """Generate caption using BLIP-2"""
+        try:
+            if not self.model_loaded:
+                return None
+            
+            # Load image
+            image = self.Image.open(image_path).convert('RGB')
+            
+            # Resize if too large for CPU
+            max_size = 512
+            if max(image.size) > max_size:
+                ratio = max_size / max(image.size)
+                new_size = (int(image.size[0] * ratio), int(image.size[1] * ratio))
+                image = image.resize(new_size, self.Image.Resampling.LANCZOS)
+            
+            # Process image
+            inputs = self.processor(images=image, return_tensors="pt")
+            
+            # Generate caption
+            generated_ids = self.model.generate(**inputs, max_length=100)
+            caption = self.processor.batch_decode(generated_ids, skip_special_tokens=True)[0].strip()
+            
+            # Enhance caption
+            enhanced = self.enhance_caption(caption)
+            
+            return enhanced
+            
+        except Exception as e:
+            print(f"Error generating caption: {e}")
+            return None
+    
+    def enhance_caption(self, caption: str) -> str:
+        """Enhance BLIP caption"""
+        # Remove prefixes
+        if caption.lower().startswith("question:") or caption.lower().startswith("answer:"):
+            caption = caption.split(":", 1)[1].strip()
+        
+        # Add quality descriptors
+        quality_phrases = [
+            "high-quality photograph",
+            "professional photography",
+            "sharp focus",
+            "excellent composition",
+            "vibrant colors",
+            "natural lighting",
+            "cinematic style",
+            "detailed image"
+        ]
+        
+        phrases_to_add = random.sample(quality_phrases, random.randint(2, 3))
+        enhanced = f"{caption}, {', '.join(phrases_to_add)}."
+        
+        return enhanced
+    
+    def update_captions_smart(self, batch_size: int = 5):
+        """Update only NEW images with BLIP-2 captions"""
+        print("\n" + "=" * 80)
+        print("🎯 SMART BLIP-2 CAPTIONING")
+        print("=" * 80)
+        
+        # Get images that need BLIP captions
+        all_images = [f for f in self.images_dir.glob("*.jpg")]
+        
+        # Filter out already BLIP-captioned images
+        images_to_process = []
+        for img_path in all_images:
+            img_id = img_path.stem.replace('img_', '')
+            if not self.tracker.is_blip_captioned(img_id):
+                images_to_process.append(img_path)
+        
+        if not images_to_process:
+            print("✅ All images already have BLIP-2 captions!")
+            print(f"Total images: {len(all_images)}")
+            print(f"Already captioned: {len(self.tracker.data.get('blip_captioned', []))}")
+            return
+        
+        print(f"📊 Found {len(images_to_process)} new images to caption")
+        print(f"📊 Already have BLIP captions: {len(self.tracker.data.get('blip_captioned', []))}")
+        print(f"📊 Total images: {len(all_images)}")
+        
+        # Setup BLIP-2 (only once)
+        if not self.setup_blip_once():
+            return
+        
+        # Create new captions file
+        new_captions_file = self.base_dir / "captions_blip.jsonl"
+        
+        # Load existing captions
+        existing_captions = {}
+        if self.metadata_file.exists():
+            with open(self.metadata_file, 'r', encoding='utf-8') as f:
+                for line in f:
+                    data = json.loads(line.strip())
+                    existing_captions[data['file_name']] = data['text']
+        
+        print(f"\n🔧 Generating BLIP-2 captions...")
+        
+        # Process in batches
+        updated_count = 0
+        with tqdm(total=len(images_to_process), desc="Generating captions") as pbar:
+            for i in range(0, len(images_to_process), batch_size):
+                batch = images_to_process[i:i+batch_size]
+                
+                for img_path in batch:
+                    # Generate BLIP caption
+                    blip_caption = self.generate_blip_caption(img_path)
+                    
+                    if blip_caption:
+                        # Update caption
+                        existing_captions[img_path.name] = blip_caption
+                        
+                        # Track as BLIP-captioned
+                        img_id = img_path.stem.replace('img_', '')
+                        self.tracker.add_blip_captioned(img_id)
+                        
+                        updated_count += 1
+                    
+                    pbar.update(1)
+                
+                # Save progress every 10 images
+                if updated_count % 10 == 0:
+                    print(f"✅ Captioned: {updated_count}/{len(images_to_process)}")
+        
+        # Save all updated captions
+        print(f"\n💾 Saving {len(existing_captions)} captions...")
+        with open(self.metadata_file, 'w', encoding='utf-8') as f:
+            for filename, caption in existing_captions.items():
+                entry = {
+                    "file_name": filename,
+                    "text": caption
+                }
+                f.write(json.dumps(entry) + '\n')
+        
+        print(f"\n🎉 BLIP-2 captioning complete!")
+        print(f"📊 Updated: {updated_count} images")
+        print(f"📊 Total BLIP-captioned: {len(self.tracker.data.get('blip_captioned', []))}")
+        print(f"📁 Saved to: {self.metadata_file}")
+
+# ================= 🚀 MAIN EXECUTION =================
+
+def main():
+    print("=" * 80)
+    print("🚀 SMART FLUX DATASET BUILDER")
+    print("=" * 80)
+    print(f"Target: {TARGET_IMAGES} High-Quality Images")
+    print(f"Location: {BASE_DIR}")
+    print("=" * 80)
+    
+    # Check D: drive
+    if not os.path.exists("D:\\"):
+        print("❌ ERROR: D: drive not found!")
+        print("Connect your external hard drive as D: drive")
+        return
+    
+    # Create downloader
+    downloader = SmartDownloader(BASE_DIR, API_KEY)
+    
+    # Ask what to do
+    print("\n📋 OPTIONS:")
+    print("1. Download new images")
+    print("2. Generate BLIP-2 captions for new images only")
+    print("3. Both (download then caption)")
+    print("4. Show statistics")
+    
+    try:
+        choice = input("\n👉 Select option (1-4): ").strip()
+        
+        if choice == "1":
+            # Download images
+            target = int(input(f"Enter number of images to download (max {TARGET_IMAGES}): "))
+            downloader.run_download(min(target, TARGET_IMAGES))
+            
+        elif choice == "2":
+            # BLIP-2 captioning only
+            updater = BlipCaptionUpdater(BASE_DIR)
+            updater.update_captions_smart(batch_size=3)
+            
+        elif choice == "3":
+            # Both
+            target = int(input(f"Enter number of images to download (max {TARGET_IMAGES}): "))
+            downloader.run_download(min(target, TARGET_IMAGES))
+            
+            # Ask about BLIP-2
+            use_blip = input("\nGenerate BLIP-2 captions now? (y/n): ")
+            if use_blip.lower() == 'y':
+                updater = BlipCaptionUpdater(BASE_DIR)
+                updater.update_captions_smart(batch_size=3)
+                
+        elif choice == "4":
+            # Show statistics
+            tracker = ProcessedTracker(PROCESSED_TRACKER)
+            image_dir = Path(BASE_DIR) / "images"
+            
+            if image_dir.exists():
+                total_images = len([f for f in image_dir.glob("*.jpg")])
+            else:
+                total_images = 0
+            
+            print(f"\n📊 DATASET STATISTICS:")
+            print(f"   Total Images: {total_images}")
+            print(f"   Downloaded IDs tracked: {len(tracker.data.get('downloaded', []))}")
+            print(f"   BLIP-captioned images: {len(tracker.data.get('blip_captioned', []))}")
+            
+            # Check captions file
+            captions_file = Path(BASE_DIR) / "captions.jsonl"
+            if captions_file.exists():
+                with open(captions_file, 'r', encoding='utf-8') as f:
+                    caption_count = sum(1 for _ in f)
+                print(f"   Captions in JSONL: {caption_count}")
+            
+            print(f"\n📁 Location: {BASE_DIR}")
+        
+        else:
+            print("❌ Invalid choice")
+            
+    except KeyboardInterrupt:
+        print("\n\n⏹️  Operation interrupted.")
+    except Exception as e:
+        print(f"\n❌ Error: {e}")
+
+# ================= 🎬 START =================
+
+if __name__ == "__main__":
+    # Check for required packages
+    try:
+        import requests
+        import tqdm
+    except ImportError:
+        print("Installing required packages...")
+        import subprocess
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "requests", "tqdm"])
+    
+    # Run main
+    main()
+
+and this code that haddle 14 domains
+import os
+import json
+import time
+import random
+import requests
+import shutil
+import hashlib
+from datetime import datetime
+from pathlib import Path
+from typing import List, Dict, Set, Tuple
+import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from tqdm import tqdm
+import subprocess
+import sys
+
+# ================= ⚙️ CONFIGURATION =================
+
+# PATHS
+BASE_DIR = r"D:\Flux_fine_tune_dataset"  # Your local external drive
+IMAGES_DIR = os.path.join(BASE_DIR, "images")
+METADATA_FILE = os.path.join(BASE_DIR, "captions.jsonl")  # Single JSONL file
+LOG_FILE = os.path.join(BASE_DIR, "download_log.txt")
+
+# QUALITY SETTINGS
+MIN_WIDTH = 1920  # HD minimum
+MIN_HEIGHT = 1080  # HD minimum
+PREFER_COLOR = True  # Avoid black and white
+QUALITY_THRESHOLD = 0.7  # Minimum quality score (0-1)
+
+# DOWNLOAD SETTINGS
+TARGET_IMAGES = 100000  # 100k target
+BATCH_SIZE = 50  # Images per batch
+MAX_WORKERS = 6  # Parallel downloads
+REQUEST_DELAY = 1.0  # Delay between API calls
+
+# ================= 🔍 DOMAIN-SPECIFIC QUERY COLLECTIONS =================
+
+class DomainQueries:
+    """Comprehensive query collections for all 14 domains"""
+    
+    @staticmethod
+    def get_human_queries() -> List[str]:
+        return [
+            # People & Portraits
+            "professional portrait photography", "fashion model editorial", "cultural traditional clothing",
+            "diverse ethnic groups", "age progression portrait", "emotional expressions photography",
+            "occupational portrait doctor engineer", "family lifestyle photography", "children playing outdoor",
+            "elderly wisdom portrait", "body positivity photography", "athletic sports portrait",
+            "wedding celebration photography", "religious ceremony traditional", "graduation portrait",
+            "business professional headshot", "artist painter studio", "musician performing live",
+            "scientist laboratory research", "construction worker building", "farmer agricultural work",
+            
+            # Specific famous people types
+            "firefighter heroic portrait", "police officer uniform", "nurse hospital portrait",
+            "teacher classroom teaching", "chef cooking kitchen", "pilot aviation uniform",
+            "astronaut space training", "dancer ballet performance", "actor film set",
+            "journalist reporting news", "programmer coding computer", "architect blueprint design",
+        ]
+    
+    @staticmethod
+    def get_animal_queries() -> List[str]:
+        return [
+            # Wildlife
+            "wildlife photography lion tiger", "safari animals african", "jungle wildlife biodiversity",
+            "arctic animals polar bear", "marine life whale shark", "bird species colorful feathers",
+            "insect macro photography", "reptile snake lizard closeup", "amphibian frog toad",
+            "endangered species conservation", "animal behavior hunting", "animal family parenting",
+            
+            # Domestic
+            "pet photography dog cat", "horse equestrian portrait", "farm animals livestock",
+            "bird pet parrot colorful", "aquarium fish colorful", "exotic pets unique",
+            
+            # Specific species
+            "bald eagle flying", "peacock displaying feathers", "butterfly macro wings",
+            "elephant herd african", "dolphin jumping ocean", "panda bear bamboo",
+            "koala eucalyptus tree", "penguin antarctic colony", "wolf pack forest",
+            "octopus underwater intelligent", "jellyfish bioluminescent ocean",
+        ]
+    
+    @staticmethod
+    def get_nature_queries() -> List[str]:
+        return [
+            # Landscapes
+            "4k landscape photography", "mountain range panorama", "forest woodland misty",
+            "desert dunes sunset", "ocean waves crashing", "river flowing waterfall",
+            "aurora borealis northern lights", "volcano erupting lava", "cave system stalactites",
+            
+            # Weather & Sky
+            "storm clouds lightning", "rainbow sky after rain", "sunrise golden hour",
+            "sunset colorful sky", "night stars milky way", "foggy mysterious landscape",
+            
+            # Specific famous places
+            "grand canyon national park", "amazon rainforest", "great barrier reef",
+            "mount everest himalayas", "niagara falls water", "antelope canyon light beams",
+            "iceland volcanic landscape", "swiss alps mountain", "sahara desert dunes",
+        ]
+    
+    @staticmethod
+    def get_architecture_queries() -> List[str]:
+        return [
+            # Modern Architecture
+            "skyscraper city skyline", "modern architecture building", "futuristic building design",
+            "bridge engineering masterpiece", "airport terminal modern", "museum architecture art",
+            
+            # Historical
+            "historical castle medieval", "ancient ruins roman", "pyramid egypt ancient",
+            "temple architecture asian", "cathedral gothic architecture", "palace royal residence",
+            
+            # Famous landmarks
+            "eiffel tower paris", "statue of liberty new york", "taj mahal india",
+            "great wall china", "colosseum rome", "sydney opera house",
+            "burj khalifa dubai", "golden gate bridge", "mount rushmore",
+            "christ the redeemer brazil", "machu picchu peru", "petra jordan",
+            
+            # Interior
+            "luxury interior design", "minimalist home interior", "hotel lobby architecture",
+            "restaurant interior design", "library interior books", "museum gallery interior",
+        ]
+    
+    @staticmethod
+    def get_city_queries() -> List[str]:
+        return [
+            # Cityscapes
+            "city skyline night lights", "urban street photography", "city aerial view drone",
+            "busy downtown metropolis", "neighborhood residential", "marketplace busy crowd",
+            
+            # Famous cities
+            "new york city times square", "tokyo shibuya crossing", "london big ben",
+            "paris city of lights", "dubai modern city", "singapore marina bay",
+            "hong kong skyline", "venice canals italy", "barcelona architecture",
+            "rio de janeiro beach", "amsterdam canals houses", "prague old town",
+            
+            # City life
+            "public transportation subway", "street food market", "shopping district busy",
+            "park urban green space", "festival celebration city", "nightlife city lights",
+        ]
+    
+    @staticmethod
+    def get_country_flags_queries() -> List[str]:
+        return [
+            # Flags
+            "national flag waving", "country flags collection", "olympic flags stadium",
+            "united nations flags", "historical flags vintage", "flag ceremony military",
+            
+            # Specific countries
+            "american flag usa", "british union jack", "japanese flag red sun",
+            "french tricolor flag", "german flag black red gold", "canadian flag maple leaf",
+            "australian flag stars", "brazilian flag green yellow", "indian flag saffron green",
+            "chinese flag red stars", "russian flag white blue red", "mexican flag eagle snake",
+            
+            # Cultural symbols
+            "national emblem symbol", "patriotic celebration", "independence day flags",
+        ]
+    
+    @staticmethod
+    def get_technology_queries() -> List[str]:
+        return [
+            # Modern Tech
+            "technology innovation concept", "futuristic gadgets devices", "robotics artificial intelligence",
+            "computer server data center", "smartphone tablet devices", "virtual reality headset",
+            "3d printing technology", "drone aerial technology", "self driving car",
+            "space technology rocket", "medical technology equipment", "renewable energy solar",
+            
+            # Specific tech
+            "apple products design", "tesla electric car", "spacex rocket launch",
+            "nasa space mission", "quantum computer", "neural network visualization",
+            "cybersecurity concept", "internet of things", "blockchain technology",
+        ]
+    
+    @staticmethod
+    def get_art_queries() -> List[str]:
+        return [
+            # Traditional Art
+            "oil painting masterpiece", "watercolor art colorful", "sculpture art museum",
+            "renaissance art painting", "impressionist artwork", "modern art abstract",
+            
+            # Digital Art
+            "digital painting fantasy", "concept art sci-fi", "3d rendering artwork",
+            "matte painting landscape", "character design art", "environment concept art",
+            
+            # Photography Styles
+            "cinematic photography movie", "street photography urban", "macro photography detail",
+            "black and white photography", "colorful vibrant photography", "minimalist photography",
+            
+            # Specific artworks
+            "mona lisa painting", "starry night van gogh", "the scream painting",
+            "guernica picasso", "creation of adam", "girl with pearl earring",
+        ]
+    
+    @staticmethod
+    def get_food_queries() -> List[str]:
+        return [
+            # Cuisine
+            "gourmet food photography", "italian cuisine pasta", "japanese sushi platter",
+            "mexican food tacos", "indian curry colorful", "french pastry dessert",
+            "chinese dim sum", "thai street food", "american burger fries",
+            
+            # Food types
+            "fresh fruits vegetables", "seafood lobster crab", "steak meat gourmet",
+            "bakery bread pastries", "chocolate dessert sweet", "coffee art latte",
+            "wine cheese pairing", "cocktail drink colorful", "breakfast meal healthy",
+            
+            # Food culture
+            "restaurant kitchen cooking", "food market fresh", "street food vendor",
+            "food festival celebration", "family dinner table", "picnic outdoor food",
+        ]
+    
+    @staticmethod
+    def get_transportation_queries() -> List[str]:
+        return [
+            # Vehicles
+            "luxury car sports", "vintage classic car", "motorcycle bike racing",
+            "airplane aircraft aviation", "train railway locomotive", "ship boat yacht",
+            "bicycle cycling sport", "helicopter aerial", "spacecraft rocket",
+            
+            # Transportation scenes
+            "traffic city street", "airport terminal planes", "train station busy",
+            "harbor port ships", "highway road trip", "parking lot cars",
+            
+            # Specific vehicles
+            "ferrari sports car", "harley davidson motorcycle", "boeing 747 airplane",
+            "bullet train japan", "cruise ship ocean", "formula 1 racing",
+            "electric vehicle charging", "autonomous car future", "vintage train steam",
+        ]
+    
+    @staticmethod
+    def get_science_queries() -> List[str]:
+        return [
+            # Science & Research
+            "scientific laboratory equipment", "microscopic cell biology", "chemistry experiment colorful",
+            "physics concept visualization", "astronomy telescope stars", "geology rock formations",
+            "medical surgery operation", "genetics dna helix", "environmental science nature",
+            
+            # Educational
+            "classroom science experiment", "university research lab", "science museum interactive",
+            "engineering design process", "mathematics formula chalkboard", "technology workshop makerspace",
+            
+            # Discoveries
+            "space discovery galaxy", "medical breakthrough", "archaeological excavation",
+            "ocean exploration deep sea", "volcanic research", "climate change study",
+        ]
+    
+    @staticmethod
+    def get_sports_queries() -> List[str]:
+        return [
+            # Sports Action
+            "sports action photography", "football soccer match", "basketball game dunk",
+            "tennis match Wimbledon", "gymnastics athletic performance", "swimming competition pool",
+            "martial arts karate", "boxing fight ring", "skiing snow sports",
+            "surfing ocean waves", "cycling race tour", "baseball game hit",
+            
+            # Stadiums & Events
+            "olympic games stadium", "world cup football", "super bowl american football",
+            "formula 1 race track", "marathon running crowd", "extreme sports adventure",
+            
+            # Athletes
+            "athlete portrait strong", "team sports celebration", "coaching training session",
+            "fitness gym workout", "yoga meditation practice", "dance performance stage",
+        ]
+    
+    @staticmethod
+    def get_fantasy_queries() -> List[str]:
+        return [
+            # Fantasy Worlds
+            "fantasy art dragon", "mythical creatures artwork", "wizard magic spell",
+            "castle fantasy landscape", "elf forest mystical", "dwarf mountain kingdom",
+            "orc warrior battle", "fairy magical forest", "unicorn mythical creature",
+            
+            # Sci-Fi
+            "sci-fi futuristic city", "alien planet landscape", "cyberpunk neon city",
+            "space opera starship", "robot humanoid future", "time travel concept",
+            
+            # Game Art
+            "video game concept art", "rpg fantasy character", "mmorpg world design",
+            "board game fantasy", "cosplay costume convention", "virtual reality world",
+        ]
+    
+    @staticmethod
+    def get_historical_queries() -> List[str]:
+        return [
+            # Historical Periods
+            "ancient egypt artifacts", "medieval knights armor", "renaissance period art",
+            "industrial revolution factory", "world war historical", "vintage photography 1900s",
+            
+            # Historical Events
+            "moon landing apollo", "berlin wall falling", "independence declaration",
+            "exploration age sailing", "gold rush california", "pyramid construction ancient",
+            
+            # Historical Figures
+            "historical portrait painting", "famous inventor workshop", "ancient philosopher statue",
+            "military leader portrait", "artist historical studio", "scientist historical discovery",
+        ]
+    
+    @staticmethod
+    def get_ai_generated_queries() -> List[str]:
+        return [
+            # AI Art
+            "AI generated artwork", "stable diffusion art", "midjourney artwork",
+            "DALL-E generated image", "neural network art", "generative AI art",
+            
+            # Style Variations
+            "in style of van gogh", "cyberpunk AI art", "fantasy AI generated",
+            "surreal AI artwork", "abstract AI generation", "concept art AI",
+            
+            # Prominent AI artists
+            "greg rutkowski style", "artgerm style portrait", "loish style illustration",
+            "studio ghibli style", "pixar animation style", "disney concept art style",
+        ]
+
+# ================= 🎨 PROMPT ENHANCEMENT =================
+
+class PromptEnhancer:
+    """Enhance basic queries with quality and style descriptors"""
+    
+    STYLE_DESCRIPTORS = [
+        "photorealistic", "hyperrealistic", "cinematic", "dramatic", "epic",
+        "professional photography", "high resolution", "4k", "8k", "ultra HD",
+        "sharp focus", "detailed", "intricate", "stunning", "breathtaking",
+        "award-winning", "editorial", "magazine quality", "National Geographic style",
+        "vibrant colors", "rich contrast", "perfect lighting", "natural lighting",
+        "studio lighting", "golden hour", "blue hour", "moody", "atmospheric"
+    ]
+    
+    COMPOSITION_DESCRIPTORS = [
+        "rule of thirds", "symmetrical composition", "balanced framing",
+        "leading lines", "layered composition", "depth of field",
+        "shallow depth of field", "wide angle", "telephoto", "macro",
+        "close-up", "medium shot", "full body", "portrait orientation",
+        "landscape orientation", "square format", "panoramic"
+    ]
+    
+    QUALITY_DESCRIPTORS = [
+        "no watermark", "no text", "no logo", "clean background",
+        "professional grade", "commercial use", "stock photo quality",
+        "high detail", "excellent composition", "perfect exposure",
+        "color graded", "post-processed", "retouched"
+    ]
+    
+    @staticmethod
+    def enhance_query(base_query: str) -> str:
+        """Add quality and style descriptors to query"""
+        # Randomly select descriptors
+        style = random.sample(PromptEnhancer.STYLE_DESCRIPTORS, random.randint(2, 4))
+        composition = random.sample(PromptEnhancer.COMPOSITION_DESCRIPTORS, random.randint(1, 2))
+        quality = random.sample(PromptEnhancer.QUALITY_DESCRIPTORS, random.randint(2, 3))
+        
+        # Combine
+        enhanced = f"{base_query}, {', '.join(style)}, {', '.join(composition)}, {', '.join(quality)}"
+        return enhanced
+
+# ================= 📥 IMAGE DOWNLOADER =================
+
+class LocalImageDownloader:
+    """Download high-quality images directly to local drive"""
+    
+    def __init__(self, base_dir: str):
+        self.base_dir = Path(base_dir)
+        self.images_dir = self.base_dir / "images"
+        self.metadata_file = self.base_dir / "captions.jsonl"
+        self.log_file = self.base_dir / "download_log.txt"
+        
+        # Create directories
+        self.images_dir.mkdir(parents=True, exist_ok=True)
+        
+        # Setup logging
+        self.setup_logging()
+        
+        # Track downloaded images
+        self.downloaded_hashes = set()
+        self.load_downloaded_hashes()
+        
+        # API configuration
+        self.api_key = "XmJiVRIbnWBRz2TGwuGR908unnSyYA7FTOsrvU5KCWbmOtOeMPfu3mTp"  # Your Pexels key
+        self.headers = {"Authorization": self.api_key}
+        
+        # Domain queries
+        self.domain_queries = self.get_all_queries()
+        
+    def setup_logging(self):
+        """Setup file logging"""
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s - %(levelname)s - %(message)s',
+            handlers=[
+                logging.FileHandler(self.log_file),
+                logging.StreamHandler()
+            ]
+        )
+        self.logger = logging.getLogger(__name__)
+    
+    def get_all_queries(self) -> List[str]:
+        """Get all queries from all domains"""
+        all_queries = []
+        
+        # Add enhanced queries from all domains
+        domain_methods = [
+            DomainQueries.get_human_queries,
+            DomainQueries.get_animal_queries,
+            DomainQueries.get_nature_queries,
+            DomainQueries.get_architecture_queries,
+            DomainQueries.get_city_queries,
+            DomainQueries.get_country_flags_queries,
+            DomainQueries.get_technology_queries,
+            DomainQueries.get_art_queries,
+            DomainQueries.get_food_queries,
+            DomainQueries.get_transportation_queries,
+            DomainQueries.get_science_queries,
+            DomainQueries.get_sports_queries,
+            DomainQueries.get_fantasy_queries,
+            DomainQueries.get_historical_queries,
+            DomainQueries.get_ai_generated_queries,
+        ]
+        
+        for method in domain_methods:
+            queries = method()
+            # Enhance each query
+            for query in queries:
+                enhanced = PromptEnhancer.enhance_query(query)
+                all_queries.append(enhanced)
+        
+        # Shuffle for randomness
+        random.shuffle(all_queries)
+        return all_queries
+    
+    def load_downloaded_hashes(self):
+        """Load hashes of already downloaded images"""
+        hash_file = self.base_dir / "image_hashes.txt"
+        if hash_file.exists():
+            with open(hash_file, 'r') as f:
+                self.downloaded_hashes = set(line.strip() for line in f if line.strip())
+    
+    def save_image_hash(self, image_hash: str):
+        """Save hash of downloaded image"""
+        hash_file = self.base_dir / "image_hashes.txt"
+        with open(hash_file, 'a') as f:
+            f.write(image_hash + '\n')
+        self.downloaded_hashes.add(image_hash)
+    
+    def calculate_image_hash(self, image_path: Path) -> str:
+        """Calculate hash of image file"""
+        with open(image_path, 'rb') as f:
+            return hashlib.md5(f.read()).hexdigest()
+    
+    def search_pexels(self, query: str, per_page: int = 20) -> List[dict]:
+        """Search Pexels API for images"""
+        try:
+            url = "https://api.pexels.com/v1/search"
+            params = {
+                "query": query,
+                "per_page": per_page,
+                "page": random.randint(1, 5),  # Random page for variety
+                "orientation": random.choice(["landscape", "portrait", "square"])
+            }
+            
+            response = requests.get(url, headers=self.headers, params=params, timeout=30)
+            
+            if response.status_code == 200:
+                data = response.json()
+                return data.get("photos", [])
+            elif response.status_code == 429:
+                self.logger.warning("Rate limit exceeded, waiting 1 hour...")
+                time.sleep(3600)
+                return []
+            else:
+                self.logger.error(f"API error: {response.status_code}")
+                return []
+                
+        except Exception as e:
+            self.logger.error(f"Search error: {e}")
+            return []
+    
+    def is_high_quality(self, photo: dict) -> bool:
+        """Check if image meets quality criteria"""
+        # Check resolution
+        if photo.get("width", 0) < MIN_WIDTH or photo.get("height", 0) < MIN_HEIGHT:
+            return False
+        
+        # Check if it's likely color (not black and white)
+        if PREFER_COLOR:
+            avg_color = photo.get("avg_color", "")
+            if avg_color:
+                # Check if it's grayscale (R=G=B)
+                if avg_color.startswith("#"):
+                    r = int(avg_color[1:3], 16)
+                    g = int(avg_color[3:5], 16)
+                    b = int(avg_color[5:7], 16)
+                    if abs(r - g) < 10 and abs(g - b) < 10:
+                        return False  # Likely black and white
+        
+        return True
+    
+    def download_image(self, photo: dict, index: int) -> Tuple[bool, str, str]:
+        """Download a single image"""
+        try:
+            # Get best quality URL
+            src = photo.get("src", {})
+            url = src.get("original") or src.get("large2x") or src.get("large")
+            
+            if not url:
+                return False, "", "No valid URL"
+            
+            # Download image
+            response = requests.get(url, stream=True, timeout=30)
+            if response.status_code != 200:
+                return False, "", f"Download failed: {response.status_code}"
+            
+            # Generate filename
+            filename = f"img_{index:06d}.jpg"
+            filepath = self.images_dir / filename
+            
+            # Save image
+            with open(filepath, 'wb') as f:
+                for chunk in response.iter_content(chunk_size=8192):
+                    f.write(chunk)
+            
+            # Calculate hash
+            image_hash = self.calculate_image_hash(filepath)
+            
+            # Check if duplicate
+            if image_hash in self.downloaded_hashes:
+                filepath.unlink()  # Delete duplicate
+                return False, "", "Duplicate image"
+            
+            # Save hash
+            self.save_image_hash(image_hash)
+            
+            # Generate caption from description
+            caption = self.generate_caption(photo, filename)
+            
+            return True, filename, caption
+            
+        except Exception as e:
+            self.logger.error(f"Error downloading image: {e}")
+            return False, "", str(e)
+    
+    def generate_caption(self, photo: dict, filename: str) -> str:
+        """Generate descriptive caption from image data"""
+        # Start with basic description
+        alt_text = photo.get("alt", "")
+        photographer = photo.get("photographer", "")
+        
+        # Build caption
+        caption_parts = []
+        
+        # Add description if available
+        if alt_text and len(alt_text) > 10:
+            caption_parts.append(alt_text)
+        else:
+            # Generate generic caption based on query context
+            caption_parts.append("A high-quality photograph")
+        
+        # Add quality descriptors
+        quality_descriptors = [
+            "photorealistic",
+            "high resolution",
+            "professional photography",
+            "sharp focus",
+            "excellent composition"
+        ]
+        
+        # Add 2-3 random quality descriptors
+        caption_parts.extend(random.sample(quality_descriptors, random.randint(2, 3)))
+        
+        # Add photographer credit if available
+        if photographer:
+            caption_parts.append(f"by {photographer}")
+        
+        # Join caption
+        caption = ", ".join(caption_parts) + "."
+        
+        # Create JSONL entry
+        entry = {
+            "file_name": filename,
+            "text": caption
+        }
+        
+        return json.dumps(entry)
+    
+    def save_caption(self, caption_json: str):
+        """Save caption to JSONL file"""
+        with open(self.metadata_file, 'a', encoding='utf-8') as f:
+            f.write(caption_json + '\n')
+    
+    def download_batch(self, query: str, start_index: int) -> Tuple[int, int]:
+        """Download a batch of images for a query"""
+        downloaded = 0
+        attempts = 0
+        
+        self.logger.info(f"Searching: {query}")
+        
+        # Search for images
+        photos = self.search_pexels(query)
+        
+        if not photos:
+            self.logger.warning(f"No results for query: {query}")
+            return 0, 0
+        
+        # Filter for quality
+        quality_photos = [p for p in photos if self.is_high_quality(p)]
+        
+        if not quality_photos:
+            self.logger.warning(f"No quality images for query: {query}")
+            return 0, 0
+        
+        # Download images
+        current_index = start_index
+        
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            futures = []
+            for photo in quality_photos[:BATCH_SIZE]:
+                futures.append(executor.submit(self.download_image, photo, current_index))
+                current_index += 1
+            
+            for future in as_completed(futures):
+                attempts += 1
+                success, filename, caption = future.result()
+                
+                if success:
+                    downloaded += 1
+                    # Save caption
+                    self.save_caption(caption)
+                    self.logger.info(f"Downloaded: {filename}")
+                
+                # Rate limiting delay
+                time.sleep(REQUEST_DELAY / MAX_WORKERS)
+        
+        return downloaded, attempts
+    
+    def download_dataset(self, target_count: int):
+        """Main download loop"""
+        total_downloaded = 0
+        current_index = 0
+        
+        # Check existing images
+        existing_images = list(self.images_dir.glob("img_*.jpg"))
+        if existing_images:
+            # Find highest index
+            indices = [int(f.stem.split('_')[1]) for f in existing_images]
+            current_index = max(indices) + 1
+            total_downloaded = len(existing_images)
+            self.logger.info(f"Found {total_downloaded} existing images")
+        
+        # Create progress bar
+        with tqdm(total=target_count, initial=total_downloaded, desc="Downloading images") as pbar:
+            query_index = 0
+            
+            while total_downloaded < target_count:
+                # Get query (cycle through all queries)
+                query = self.domain_queries[query_index % len(self.domain_queries)]
+                
+                # Download batch
+                downloaded, attempts = self.download_batch(query, current_index)
+                
+                if downloaded > 0:
+                    total_downloaded += downloaded
+                    current_index += downloaded
+                    pbar.update(downloaded)
+                    
+                    self.logger.info(f"Batch completed: {downloaded} images, Total: {total_downloaded}")
+                
+                # Move to next query
+                query_index += 1
+                
+                # If no downloads in batch, wait before next query
+                if downloaded == 0:
+                    time.sleep(5)
+                
+                # Periodically save progress
+                if total_downloaded % 100 == 0:
+                    self.logger.info(f"Progress: {total_downloaded}/{target_count} images")
+        
+        self.logger.info(f"Download complete! Total images: {total_downloaded}")
+        
+        # Final statistics
+        self.generate_statistics()
+
+    def generate_statistics(self):
+        """Generate dataset statistics"""
+        stats_file = self.base_dir / "dataset_statistics.txt"
+        
+        total_images = len(list(self.images_dir.glob("*.jpg")))
+        metadata_lines = 0
+        
+        if self.metadata_file.exists():
+            with open(self.metadata_file, 'r', encoding='utf-8') as f:
+                metadata_lines = sum(1 for _ in f)
+        
+        stats = f"""
+        ===== DATASET STATISTICS =====
+        Total Images: {total_images}
+        Captions in JSONL: {metadata_lines}
+        Image Directory: {self.images_dir}
+        JSONL File: {self.metadata_file}
+        Log File: {self.log_file}
+        
+        Quality Settings:
+        - Minimum Resolution: {MIN_WIDTH}x{MIN_HEIGHT}
+        - Prefer Color: {PREFER_COLOR}
+        - Quality Threshold: {QUALITY_THRESHOLD}
+        
+        Last Updated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+        ==============================
+        """
+        
+        with open(stats_file, 'w', encoding='utf-8') as f:
+            f.write(stats)
+        
+        self.logger.info(stats)
+
+# ================= 🔄 BLIP-2 CAPTION UPDATER =================
+
+class Blip2CaptionUpdater:
+    """Update captions using BLIP-2 model"""
+    
+    def __init__(self, base_dir: str):
+        self.base_dir = Path(base_dir)
+        self.images_dir = self.base_dir / "images"
+        self.metadata_file = self.base_dir / "captions.jsonl"
+        self.updated_file = self.base_dir / "captions_blip2.jsonl"
+        
+        # Check for GPU
+        self.device = self.check_device()
+        
+    def check_device(self):
+        """Check if GPU is available"""
+        try:
+            import torch
+            if torch.cuda.is_available():
+                return "cuda"
+            elif torch.backends.mps.is_available():
+                return "mps"
+            else:
+                return "cpu"
+        except:
+            return "cpu"
+    
+    def setup_blip2(self):
+        """Setup BLIP-2 model"""
+        try:
+            # Install required packages
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "transformers", "torch", "pillow", "accelerate"])
+            
+            from transformers import Blip2Processor, Blip2ForConditionalGeneration
+            import torch
+            from PIL import Image
+            
+            print(f"Using device: {self.device}")
+            
+            # Load model
+            processor = Blip2Processor.from_pretrained("Salesforce/blip2-opt-2.7b")
+            model = Blip2ForConditionalGeneration.from_pretrained(
+                "Salesforce/blip2-opt-2.7b",
+                torch_dtype=torch.float16 if self.device == "cuda" else torch.float32,
+                device_map="auto" if self.device != "cpu" else None
+            )
+            
+            if self.device == "cpu":
+                model = model.to("cpu")
+            
+            return processor, model, Image
+            
+        except Exception as e:
+            print(f"Error setting up BLIP-2: {e}")
+            return None, None, None
+    
+    def generate_blip2_caption(self, image_path: Path, processor, model, Image):
+        """Generate caption using BLIP-2"""
+        try:
+            # Load image
+            image = Image.open(image_path).convert('RGB')
+            
+            # Process image
+            inputs = processor(images=image, return_tensors="pt")
+            
+            # Move to device
+            if self.device != "cpu":
+                inputs = {k: v.to(self.device) for k, v in inputs.items()}
+            
+            # Generate caption
+            generated_ids = model.generate(**inputs, max_length=100)
+            caption = processor.batch_decode(generated_ids, skip_special_tokens=True)[0].strip()
+            
+            # Enhance caption
+            enhanced = self.enhance_caption(caption)
+            
+            return enhanced
+            
+        except Exception as e:
+            print(f"Error generating caption: {e}")
+            return None
+    
+    def enhance_caption(self, caption: str) -> str:
+        """Enhance BLIP-2 caption with quality descriptors"""
+        # Remove any "Question:" or "Answer:" prefixes
+        if caption.lower().startswith("question:") or caption.lower().startswith("answer:"):
+            caption = caption.split(":", 1)[1].strip()
+        
+        # Quality descriptors to add
+        quality_phrases = [
+            "high-quality photograph",
+            "professional photography",
+            "sharp focus",
+            "excellent composition",
+            "vibrant colors",
+            "natural lighting",
+            "cinematic style",
+            "detailed image",
+            "photorealistic",
+            "stunning visual"
+        ]
+        
+        # Add 2-3 quality phrases
+        phrases_to_add = random.sample(quality_phrases, random.randint(2, 3))
+        enhanced = f"{caption}, {', '.join(phrases_to_add)}."
+        
+        return enhanced
+    
+    def update_captions(self, batch_size: int = 10):
+        """Update captions for all images using BLIP-2"""
+        print("Setting up BLIP-2 model...")
+        processor, model, Image = self.setup_blip2()
+        
+        if processor is None or model is None:
+            print("Failed to setup BLIP-2. Using existing captions.")
+            return
+        
+        # Get all images
+        image_files = list(self.images_dir.glob("*.jpg"))
+        image_files.sort()  # Sort by name
+        
+        print(f"Found {len(image_files)} images to process")
+        
+        # Process in batches
+        with open(self.updated_file, 'w', encoding='utf-8') as out_file:
+            for i in tqdm(range(0, len(image_files), batch_size), desc="Processing images"):
+                batch = image_files[i:i+batch_size]
+                
+                for image_file in batch:
+                    # Generate new caption
+                    new_caption = self.generate_blip2_caption(image_file, processor, model, Image)
+                    
+                    if new_caption:
+                        # Create entry
+                        entry = {
+                            "file_name": image_file.name,
+                            "text": new_caption
+                        }
+                        
+                        # Write to file
+                        out_file.write(json.dumps(entry) + '\n')
+                    else:
+                        # Keep original caption if BLIP-2 fails
+                        print(f"Failed to generate caption for {image_file.name}")
+                
+                # Save progress periodically
+                if (i // batch_size) % 10 == 0:
+                    print(f"Processed {min(i+batch_size, len(image_files))}/{len(image_files)} images")
+        
+        print(f"\nUpdated captions saved to: {self.updated_file}")
+        
+        # Replace original file with updated if desired
+        replace = input("\nReplace original captions with BLIP-2 generated ones? (y/n): ")
+        if replace.lower() == 'y':
+            shutil.copy(self.updated_file, self.metadata_file)
+            print("Original captions replaced with BLIP-2 generated captions.")
+
+# ================= 🚀 MAIN EXECUTION =================
+
+def main():
+    """Main function"""
+    print("=" * 80)
+    print("🚀 FLUX 100K DATASET BUILDER")
+    print("=" * 80)
+    print(f"Target: 100,000 High-Quality Images")
+    print(f"Location: {BASE_DIR}")
+    print(f"Domains: 14 Comprehensive Categories")
+    print("=" * 80)
+    
+    # Check if D: drive exists
+    if not os.path.exists("D:\\"):
+        print("❌ ERROR: D: drive not found!")
+        print("Please connect your external hard drive to D: drive")
+        print("or change BASE_DIR in the code to your desired location.")
+        return
+    
+    # Check available space (optional)
+    try:
+        import psutil
+        disk = psutil.disk_usage('D:\\')
+        free_gb = disk.free / (1024**3)
+        print(f"📊 D: Drive Space: {free_gb:.1f} GB free")
+        
+        # Estimate needed space (100k images * ~1MB each = ~100GB)
+        if free_gb < 150:
+            print("⚠️  Warning: Less than 150GB free. 100k images may need ~100GB.")
+            confirm = input("Continue anyway? (y/n): ")
+            if confirm.lower() != 'y':
+                return
+    except:
+        pass
+    
+    # Setup downloader
+    print("\n🔧 Setting up downloader...")
+    downloader = LocalImageDownloader(BASE_DIR)
+    
+    # Ask for target count
+    try:
+        existing_images = len(list(Path(IMAGES_DIR).glob("*.jpg")))
+        print(f"\n📊 Existing images: {existing_images}")
+        
+        if existing_images > 0:
+            resume = input(f"Resume download? (y/n): ")
+            if resume.lower() == 'y':
+                remaining = TARGET_IMAGES - existing_images
+                target = input(f"Download remaining {remaining:,} images? (y) or enter custom amount: ")
+                if target.lower() == 'y':
+                    target_count = remaining
+                else:
+                    target_count = int(target)
+            else:
+                target_count = int(input("Enter number of images to download: "))
+        else:
+            target_count = int(input(f"Enter number of images to download (max {TARGET_IMAGES:,}): "))
+        
+        target_count = min(target_count, TARGET_IMAGES)
+        
+        # Start download
+        print(f"\n🚀 Starting download of {target_count:,} images...")
+        print("=" * 80)
+        
+        downloader.download_dataset(target_count)
+        
+        # Ask about BLIP-2 captioning
+        print("\n" + "=" * 80)
+        use_blip = input("\nUse BLIP-2 to generate enhanced captions? (y/n): ")
+        
+        if use_blip.lower() == 'y':
+            print("\n🔧 Setting up BLIP-2 captioning...")
+            blip_updater = Blip2CaptionUpdater(BASE_DIR)
+            blip_updater.update_captions(batch_size=5)
+        
+        print("\n" + "=" * 80)
+        print("🎉 DATASET COMPLETE!")
+        print("=" * 80)
+        print(f"📁 Images saved to: {IMAGES_DIR}")
+        print(f"📝 Captions saved to: {METADATA_FILE}")
+        print(f"📊 Log file: {LOG_FILE}")
+        print("\n📋 Dataset Structure:")
+        print(f"  D:\\Flux_fine_tune_dataset\\")
+        print(f"    ├── images\\           # All downloaded images (img_000001.jpg, etc.)")
+        print(f"    ├── captions.jsonl    # Single file with all captions")
+        print(f"    ├── download_log.txt  # Download history")
+        print(f"    └── image_hashes.txt  # Duplicate prevention")
+        
+    except KeyboardInterrupt:
+        print("\n\n⏹️  Download interrupted by user.")
+        print("Progress has been saved. Run again to resume.")
+    except Exception as e:
+        print(f"\n❌ Error: {e}")
+        print("Please check your internet connection and API key.")
+
+# ================= 🎬 START =================
+
+if __name__ == "__main__":
+    # Check for required packages
+    required = ['requests', 'tqdm']
+    
+    print("Checking required packages...")
+    for package in required:
+        try:
+            __import__(package.replace('-', '_'))
+        except ImportError:
+            print(f"Installing {package}...")
+            subprocess.check_call([sys.executable, "-m", "pip", "install", package])
+    
+    # Run main function
+    main()
+
+
+now you have to make a new full advance code that solve all above issue and give more 14+ domains result more deeply and efficiently for that you can check other image resources and give fully adanvance and experts design code that solve all issue

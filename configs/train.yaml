@@ -1,0 +1,18 @@
+project: flux_full_finetune
+
+model:
+  name: FLUX.1-dev
+  latent_channels: 4
+
+data:
+  image_size: 512
+  channels: 3
+
+training:
+  batch_size: 1
+  gradient_accumulation: 32
+  learning_rate: 1e-5
+  max_steps: 100000
+
+system:
+  device: cpu
